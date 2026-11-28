@@ -1,0 +1,51 @@
+# config.toml deltas on top of jayofelony/pwnagotchi defaults
+#
+# Background: see README.md. Secrets (pwncrack API key etc.) are NOT
+# included here - this file documents structure/intent only.
+
+## 1. fs.memory: handshakes mount removed entirely
+#
+# Originally:
+#   [fs.memory.mounts.handshakes]
+#   enabled = true
+#   mount = "/etc/pwnagotchi/handshakes"
+#   size = "50M"
+#   sync = 300
+#   zram = true
+#   rsync = true
+#
+# Now: commented out entirely. /etc/pwnagotchi/handshakes is a plain
+# SD-card directory, not a zram/tmpfs mount. See docs/fs-memory-bug.md.
+
+# handshakes bewusst NICHT mehr in fs.memory/RAM: der eingebaute Sync hat
+# wiederholt zu Datenverlust gefuehrt (siehe Chat 2026-11-28, Issue #653).
+# Handshakes sind klein/selten, SD-Kartenverschleiss dadurch vernachlaessigbar.
+#[fs.memory.mounts.handshakes]
+#enabled = true
+#mount = "/etc/pwnagotchi/handshakes"
+#size = "50M"
+#sync = 300
+#zram = true
+#rsync = true
+
+## 2. Custom plugins enabled (code in custom-plugins/, see README.md)
+
+[main.plugins.handshake_backup_restore]
+enabled = true
+
+[main.plugins.handshake_memory_restore]
+enabled = true
+
+[main.plugins.incomplete_handshake_cleanup]
+enabled = true
+# optional: min_age_minutes = 10  (default)
+
+## 3. Other locally-enabled plugins (stock/default, not part of this repo)
+# [main.plugins.ina219_ups]      -> battery voltage/percent display
+# [main.plugins.expv2]           -> XP/level display
+# [main.plugins.whitelist_manager]
+# [main.plugins.handshake_dashboard]
+# [main.plugins.gps]
+# [main.plugins.display_manager]
+# [main.plugins.pwncrack]        -> enabled = true, needs its own `key`
+#                                    (pwncrack.org API key - not stored here)

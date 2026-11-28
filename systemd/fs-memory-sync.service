@@ -1,0 +1,6 @@
+[Unit]
+Description=Manueller Rueckschreib-Sync der fs.memory RAM-Mounts (Workaround)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fs-memory-sync.sh

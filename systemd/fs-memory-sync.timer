@@ -1,0 +1,10 @@
+[Unit]
+Description=Alle 2 Minuten fs.memory RAM-Mounts auf die SD-Karte zurueckschreiben
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=120
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target
