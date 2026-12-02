@@ -1,7 +1,7 @@
 # config.toml deltas on top of jayofelony/pwnagotchi defaults
 #
-# Background: see README.md. Secrets (pwncrack API key etc.) are NOT
-# included here - this file documents structure/intent only.
+# Background: see README.md. Secrets (wpa-sec API key, pwncrack API key
+# etc.) are NOT included here - this file documents structure/intent only.
 
 ## 1. fs.memory: handshakes mount removed entirely
 #
@@ -38,10 +38,50 @@ enabled = true
 
 [main.plugins.incomplete_handshake_cleanup]
 enabled = true
-# optional: min_age_minutes = 10  (default)
+min_age_minutes = 10
+# Periodic auto-delete of incomplete captures (weekly default) - see
+# README.md for why this makes sense at a transit-adjacent location.
+# Configurable live via the plugin's own web UI, which takes precedence
+# over these config.toml values after the first save there.
+auto_delete = true
+auto_delete_interval_days = 7
 
-## 3. Other locally-enabled plugins (stock/default, not part of this repo)
-# [main.plugins.ina219_ups]      -> battery voltage/percent display
+[main.plugins.speed_personality]
+enabled = true
+# Thresholds have a hysteresis gap (enter > exit) to avoid mode-flapping
+# right at the boundary.
+speed_enter_mobile_kmh = 8
+speed_exit_mobile_kmh = 4
+mobile_recon_time = 5
+mobile_hop_recon_time = 2
+mobile_min_recon_time = 1
+
+[main.plugins.ina219_ups]
+enabled = true
+i2c_bus = 1
+i2c_address = 67
+warn_percent = 20
+critical_percent = 10
+
+## 3. [main] section
+
+# Realtek 8812au/8821au monitor-mode support for 5GHz/DFS channels is
+# unreliable on this adapter (driver crash-loops with "Operation not
+# supported" when bettercap tries to use them) - restrict to 2.4GHz only.
+# See README.md.
+restrict_channels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+
+## 4. wpa-sec upload (stock plugin, API key NOT included here)
+
+[main.plugins.wpa-sec]
+enabled = true
+api_url = "https://wpa-sec.stanev.org"
+api_key = ""  # fill in your own key, never commit it
+download_results = false
+show_pwd = false
+single_files = false
+
+## 5. Other locally-enabled plugins (stock/default, not part of this repo)
 # [main.plugins.expv2]           -> XP/level display
 # [main.plugins.whitelist_manager]
 # [main.plugins.handshake_dashboard]

@@ -1,0 +1,14 @@
+[Unit]
+Description=Persistent kernel (dmesg) logger - survives reboots, for diagnosing brcmfmac/wlan0 firmware crashes
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c "dmesg -T >> /var/log/kernel-dmesg.log; echo \"--- live follow started ---\" >> /var/log/kernel-dmesg.log; exec stdbuf -oL dmesg -w -T"
+StandardOutput=append:/var/log/kernel-dmesg.log
+StandardError=append:/var/log/kernel-dmesg.log
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

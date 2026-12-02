@@ -1,0 +1,23 @@
+# Example config for scripts/wifi-by-location.py
+# Copy to /etc/pwnagotchi/wifi-locations.toml and fill in your own
+# coordinates (e.g. via `wifi-by-location.py --add-here NAME CONNECTION`
+# while standing at that location with a GPS fix) and the matching
+# NetworkManager connection profile name for each location.
+#
+# radius_m should comfortably cover your GPS fix's typical error
+# (a 120m radius was initially too tight - bumped to 150m after
+# measuring ~106m error against a geocoded address).
+
+[[location]]
+name = "Home"
+lat = 52.500000
+lon = 13.400000
+radius_m = 150
+connection = "Home-Fallback"
+
+[[location]]
+name = "Office"
+lat = 52.540000
+lon = 13.410000
+radius_m = 150
+connection = "Office-Fallback"

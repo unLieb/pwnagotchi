@@ -1,0 +1,6 @@
+[Unit]
+Description=Prueft ob wlan0 (brcmfmac) verschwunden/unavailable ist und laedt den Treiber dann neu
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wlan0-watchdog.sh

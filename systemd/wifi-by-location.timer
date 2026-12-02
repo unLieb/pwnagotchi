@@ -1,0 +1,10 @@
+[Unit]
+Description=Alle 15 Minuten das WLAN-Profil anhand der GPS-Position pruefen
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

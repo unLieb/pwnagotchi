@@ -12,8 +12,8 @@ Dieses Plugin prueft jede .pcapng-Datei im Handshake-Verzeichnis per scapy auf:
     (M1 oder M3) UND mindestens eine MIC-Antwort (M2 oder M4).
 Fehlt beides, gilt die Datei als unvollstaendig/unbrauchbar.
 
-Es gibt KEINE automatische Loeschung im Hintergrund. Alles laeuft ueber die
-Web-UI (Pwnagotchi-Weboberflaeche -> Plugins -> incomplete_handshake_cleanup):
+Alles laeuft primaer ueber die Web-UI (Pwnagotchi-Weboberflaeche -> Plugins
+-> incomplete_handshake_cleanup):
   - "Scannen" zeigt fuer jede Datei an, ob sie vollstaendig, unvollstaendig
     oder nicht parsebar ist (Parse-Fehler werden nie zur Loeschung
     vorgeschlagen - im Zweifel aufbewahren).
@@ -23,6 +23,21 @@ Web-UI (Pwnagotchi-Weboberflaeche -> Plugins -> incomplete_handshake_cleanup):
   - Einzelne Dateien lassen sich per Checkbox abwaehlen, oder man loescht
     alle gerade als unvollstaendig erkannten Dateien auf einen Klick
     (mit Bestaetigungsdialog).
+
+Optional gibt es eine automatische Loeschung im Hintergrund (standardmaessig
+AUS): in einem festen Abstand (Tage) werden alle aktuell als "unvollstaendig"
+erkannten Dateien automatisch geloescht - exakt dieselbe Logik/denselben
+Sicherheitscheck wie der manuelle Button. Sinnvoll z.B. an Standorten mit
+viel wiederkehrendem Durchgangsverkehr (Haltestelle vor der Tuer o.ae.), wo
+auch "zufaellige" Handy-/Auto-Hotspots eine reelle Chance haben, beim
+naechsten Mal doch noch einen vollstaendigen Handshake abzugeben, wenn man
+sie vorher wieder zum Angriff freigibt.
+
+Ein- und ausschalten sowie der Tage-Abstand lassen sich direkt im Web-UI
+oben auf dieser Seite setzen (Checkbox + Tage-Feld + "Speichern") - wirkt
+sofort, ohne config.toml anzufassen oder pwnagotchi neu zu starten. Die
+config.toml-Werte unten sind nur der Startwert beim allerersten Laden;
+danach gewinnt immer das, was zuletzt im Web-UI gespeichert wurde.
 
 Wichtiger Hinweis zum Zusammenspiel mit handshake_memory_restore:
   Das Loeschen einer wirklich unvollstaendigen Datei ist hier erwuenscht,
@@ -34,9 +49,13 @@ Wichtiger Hinweis zum Zusammenspiel mit handshake_memory_restore:
 Konfiguration (config.toml):
     [main.plugins.incomplete_handshake_cleanup]
     enabled = true
-    min_age_minutes = 10   # optional, Standardwert siehe oben
+    min_age_minutes = 10        # optional, Standardwert siehe oben
+    auto_delete = false         # optional, Standard: aus (nur manueller Button)
+    auto_delete_interval_days = 7   # optional, nur relevant wenn auto_delete = true
+    backup_dir = "/etc/pwnagotchi/handshakes-backup"  # optional, Standardwert siehe oben
 """
 
+import json
 import logging
 import os
 import re
@@ -56,19 +75,33 @@ RESPONSE_MESSAGES = (2, 4)
 
 class IncompleteHandshakeCleanup(plugins.Plugin):
     __author__ = "unLieb"
-    __version__ = "1.0.0"
+    __version__ = "1.1.0"
     __license__ = "GPL3"
     __description__ = (
         "Web-UI: zeigt an, welche .pcapng-Dateien keinen vollstaendigen WPA-Handshake/PMKID "
-        "enthalten, und erlaubt deren manuelle Loeschung per Knopfdruck."
+        "enthalten, und erlaubt deren manuelle Loeschung per Knopfdruck. Optional: automatische "
+        "Loeschung in einstellbarem Abstand (auto_delete / auto_delete_interval_days)."
     )
 
     def on_loaded(self):
         self.handshake_dir = self.options.get("handshake_dir", "/etc/pwnagotchi/handshakes")
         self.min_age_minutes = int(self.options.get("min_age_minutes", 10))
+        self.backup_dir = self.options.get("backup_dir", "/etc/pwnagotchi/handshakes-backup")
+        self._state_file = os.path.join(self.handshake_dir, ".incomplete_cleanup_last_run")
+        self._settings_file = os.path.join(self.handshake_dir, ".incomplete_cleanup_settings.json")
+
+        # config.toml liefert die Standardwerte; eine im Web-UI gespeicherte
+        # Einstellung (siehe _load_settings_override) ueberschreibt sie beim
+        # Laden und wirkt sofort, ohne config.toml anzufassen oder neu zu
+        # starten.
+        self.auto_delete = bool(self.options.get("auto_delete", False))
+        self.auto_delete_interval_days = float(self.options.get("auto_delete_interval_days", 7))
+        self._load_settings_override()
+
         logging.info(
-            "[incomplete_handshake_cleanup] geladen (Verzeichnis: %s, min_age_minutes: %d)",
-            self.handshake_dir, self.min_age_minutes,
+            "[incomplete_handshake_cleanup] geladen (Verzeichnis: %s, min_age_minutes: %d, "
+            "auto_delete: %s, auto_delete_interval_days: %s)",
+            self.handshake_dir, self.min_age_minutes, self.auto_delete, self.auto_delete_interval_days,
         )
 
     # --------------------------------------------------------------- webhook
@@ -83,19 +116,84 @@ class IncompleteHandshakeCleanup(plugins.Plugin):
             return jsonify(self._scan())
 
         if subpath == "api/delete":
-            return self._api_delete(request)
+            data = request.get_json(force=True, silent=True) or {}
+            filenames = data.get("files") or []
+            if not isinstance(filenames, list) or not filenames:
+                return jsonify({"ok": False, "error": "keine Dateien angegeben"}), 400
+            deleted, skipped = self._delete_filenames(filenames)
+            return jsonify({"ok": True, "deleted": deleted, "skipped": skipped})
+
+        if subpath == "api/settings" and request.method == "GET":
+            return jsonify(self._settings_payload())
+
+        if subpath == "api/settings" and request.method == "POST":
+            return self._api_save_settings(request)
 
         return jsonify({"ok": False, "error": "not found"}), 404
 
-    def _api_delete(self, request):
-        data = request.get_json(force=True, silent=True) or {}
-        filenames = data.get("files") or []
-        if not isinstance(filenames, list) or not filenames:
-            return jsonify({"ok": False, "error": "keine Dateien angegeben"}), 400
+    def _settings_payload(self):
+        last_run = self._read_last_run()
+        next_run = (last_run + self.auto_delete_interval_days * 86400) if (self.auto_delete and last_run) else None
+        return {
+            "auto_delete": self.auto_delete,
+            "auto_delete_interval_days": self.auto_delete_interval_days,
+            "last_run": last_run,
+            "next_run": next_run,
+        }
 
-        # Sicherheitscheck: nur Dateien loeschen, die wir selbst gerade als
-        # "unvollstaendig" und "alt genug" einstufen - niemals blind auf den
-        # vom Client gesendeten Dateinamen vertrauen.
+    def _api_save_settings(self, request):
+        data = request.get_json(force=True, silent=True) or {}
+        if "auto_delete" not in data or "auto_delete_interval_days" not in data:
+            return jsonify({"ok": False, "error": "auto_delete und auto_delete_interval_days angeben"}), 400
+
+        try:
+            interval = float(data["auto_delete_interval_days"])
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "auto_delete_interval_days muss eine Zahl sein"}), 400
+        if interval <= 0:
+            return jsonify({"ok": False, "error": "auto_delete_interval_days muss groesser als 0 sein"}), 400
+
+        self.auto_delete = bool(data["auto_delete"])
+        self.auto_delete_interval_days = interval
+        self._save_settings_override()
+
+        logging.info(
+            "[incomplete_handshake_cleanup] Einstellungen per Web-UI geaendert: "
+            "auto_delete=%s, auto_delete_interval_days=%s",
+            self.auto_delete, self.auto_delete_interval_days,
+        )
+        return jsonify({"ok": True, **self._settings_payload()})
+
+    def _load_settings_override(self):
+        try:
+            with open(self._settings_file, "r") as fp:
+                data = json.load(fp)
+            self.auto_delete = bool(data["auto_delete"])
+            self.auto_delete_interval_days = float(data["auto_delete_interval_days"])
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            pass
+
+    def _save_settings_override(self):
+        try:
+            with open(self._settings_file, "w") as fp:
+                json.dump(
+                    {"auto_delete": self.auto_delete, "auto_delete_interval_days": self.auto_delete_interval_days},
+                    fp,
+                )
+        except OSError:
+            logging.exception("[incomplete_handshake_cleanup] Konnte Einstellungen nicht speichern")
+
+    def _delete_filenames(self, filenames):
+        """Loescht filenames, aber nur die, die _scan() JETZT noch als
+        'unvollstaendig' einstuft - niemals blind auf eine evtl. veraltete
+        Liste vertrauen. Gemeinsam genutzt vom manuellen Button und der
+        automatischen Loeschung.
+
+        Loescht auch die passende Kopie in backup_dir (falls vorhanden):
+        sonst wuerde der naechste Lauf von fs-memory-sync.sh die Datei aus
+        dem Backup zurueck ins Live-Verzeichnis kopieren, und die Loeschung
+        waere binnen 2 Minuten wieder rueckgaengig gemacht (beobachtet,
+        siehe Chat 2026-11-28)."""
         current = {e["filename"]: e for e in self._scan()}
 
         deleted = []
@@ -113,8 +211,75 @@ class IncompleteHandshakeCleanup(plugins.Plugin):
             except OSError:
                 logging.exception("[incomplete_handshake_cleanup] Konnte %s nicht loeschen", fname)
                 skipped.append(fname)
+                continue
 
-        return jsonify({"ok": True, "deleted": deleted, "skipped": skipped})
+            backup_path = os.path.join(self.backup_dir, fname)
+            try:
+                os.remove(backup_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.exception(
+                    "[incomplete_handshake_cleanup] Konnte Backup-Kopie %s nicht loeschen", fname
+                )
+
+            gps_fname = fname[:-len(".pcapng")] + ".gps.json" if fname.endswith(".pcapng") else None
+            if gps_fname:
+                for base in (self.handshake_dir, self.backup_dir):
+                    try:
+                        os.remove(os.path.join(base, gps_fname))
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logging.exception(
+                            "[incomplete_handshake_cleanup] Konnte %s nicht loeschen", gps_fname
+                        )
+
+        return deleted, skipped
+
+    # ------------------------------------------------------------- auto-run
+
+    def on_epoch(self, agent, epoch, epoch_data):
+        if not self.auto_delete:
+            return
+        try:
+            self._run_auto_delete_if_due()
+        except Exception:
+            logging.exception("[incomplete_handshake_cleanup] Fehler bei automatischer Loeschung")
+
+    def _run_auto_delete_if_due(self):
+        last_run = self._read_last_run()
+        interval_seconds = self.auto_delete_interval_days * 86400
+        now = time.time()
+        if last_run is not None and (now - last_run) < interval_seconds:
+            return
+
+        entries = self._scan()
+        filenames = [e["filename"] for e in entries if e["status"] == "unvollstaendig"]
+        if filenames:
+            deleted, skipped = self._delete_filenames(filenames)
+            logging.info(
+                "[incomplete_handshake_cleanup] automatische Loeschung: %d geloescht, %d uebersprungen",
+                len(deleted), len(skipped),
+            )
+        else:
+            logging.info("[incomplete_handshake_cleanup] automatische Loeschung: nichts zu tun")
+
+        self._write_last_run(now)
+
+    def _read_last_run(self):
+        try:
+            with open(self._state_file, "r") as fp:
+                return float(json.load(fp)["last_run"])
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            return None
+
+    def _write_last_run(self, ts):
+        try:
+            with open(self._state_file, "w") as fp:
+                json.dump({"last_run": ts}, fp)
+        except OSError:
+            logging.exception("[incomplete_handshake_cleanup] Konnte Zeitstempel nicht speichern")
 
     # ------------------------------------------------------------------ scan
 
@@ -257,11 +422,29 @@ class IncompleteHandshakeCleanup(plugins.Plugin):
   .msg { margin-top: 10px; font-size: 0.85em; min-height: 16px; }
   .msg.ok { color: #4caf50; }
   .msg.err { color: #e53935; }
+  .panel { border: 1px solid #222; border-radius: 4px; padding: 10px 12px; margin-bottom: 14px; }
+  .panel-title { color: #4caf50; font-size: 0.8em; text-transform: uppercase; margin-bottom: 8px; }
+  .panel-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.85em; }
+  .panel-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .panel-row input[type="number"] { width: 70px; background: #0a0a0a; border: 1px solid #333; color: #d0d0d0; padding: 4px 6px; font-family: inherit; }
+  .panel-info { font-size: 0.78em; color: #777; margin-top: 6px; }
 </style>
 </head>
 <body>
   <h1>&#128465; Handshake-Cleanup</h1>
   <div class="sub">Dateien ohne vollstaendigen WPA-Handshake/PMKID finden und auf Wunsch loeschen</div>
+
+  <div class="panel">
+    <div class="panel-title">Automatische Loeschung</div>
+    <div class="panel-row">
+      <label><input type="checkbox" id="autoDeleteEnabled"> aktiv</label>
+      <span>alle</span>
+      <input type="number" id="autoDeleteInterval" min="0.1" step="0.5" value="7">
+      <span>Tage</span>
+      <button class="btn" onclick="saveSettings()">Speichern</button>
+    </div>
+    <div class="panel-info" id="settingsInfo"></div>
+  </div>
 
   <div class="bar">
     <button class="btn" onclick="scan()">&#8635; Scannen</button>
@@ -314,6 +497,12 @@ async function scan() {
   render();
   msg.textContent = '';
 }
+function formatAge(minutes) {
+  if (minutes < 60) return `${minutes} min`;
+  const hours = minutes / 60;
+  if (hours < 24) return `${hours.toFixed(1)} h`;
+  return `${(hours / 24).toFixed(1)} d`;
+}
 function render() {
   const tbody = document.getElementById('tbody');
   const total = lastScan.length;
@@ -329,7 +518,7 @@ function render() {
         <td>${escapeHtml(e.ssid)}</td>
         <td class="mono">${escapeHtml(e.bssid)}</td>
         <td>${e.size_kb} KB</td>
-        <td>${e.age_minutes} min</td>
+        <td>${formatAge(e.age_minutes)}</td>
         <td class="${cls}">${label}</td>
       </tr>
     `;
@@ -357,7 +546,49 @@ function deleteAllIncomplete() {
   const filenames = lastScan.filter(e => e.status === 'unvollstaendig').map(e => e.filename);
   doDelete(filenames);
 }
+function fmtWhen(unixSeconds) {
+  if (!unixSeconds) return null;
+  return new Date(unixSeconds * 1000).toLocaleString('de-DE');
+}
+function renderSettingsInfo(s) {
+  const info = document.getElementById('settingsInfo');
+  if (!s.auto_delete) { info.textContent = 'Automatische Loeschung ist aus - nur der manuelle Button loescht.'; return; }
+  const last = fmtWhen(s.last_run);
+  const next = fmtWhen(s.next_run);
+  info.textContent = (last ? `Letzter Lauf: ${last}. ` : 'Noch nie gelaufen. ')
+    + (next ? `Naechster Lauf: ${next}.` : 'Naechster Lauf: beim naechsten Epoch faellig.');
+}
+async function loadSettings() {
+  const { ok, body } = await api('/plugins/incomplete_handshake_cleanup/api/settings');
+  if (!ok) return;
+  document.getElementById('autoDeleteEnabled').checked = !!body.auto_delete;
+  document.getElementById('autoDeleteInterval').value = body.auto_delete_interval_days;
+  renderSettingsInfo(body);
+}
+async function saveSettings() {
+  const msg = document.getElementById('msg');
+  const auto_delete = document.getElementById('autoDeleteEnabled').checked;
+  const auto_delete_interval_days = parseFloat(document.getElementById('autoDeleteInterval').value);
+  if (!(auto_delete_interval_days > 0)) {
+    msg.textContent = 'Tage-Wert muss groesser als 0 sein';
+    msg.className = 'msg err';
+    return;
+  }
+  const { ok, body } = await api('/plugins/incomplete_handshake_cleanup/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({ auto_delete, auto_delete_interval_days }),
+  });
+  if (ok && body.ok) {
+    msg.textContent = 'Einstellungen gespeichert';
+    msg.className = 'msg ok';
+    renderSettingsInfo(body);
+  } else {
+    msg.textContent = (body && body.error) || 'Fehler beim Speichern';
+    msg.className = 'msg err';
+  }
+}
 scan();
+loadSettings();
 </script>
 </body>
 </html>

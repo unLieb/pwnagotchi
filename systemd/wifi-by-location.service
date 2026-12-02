@@ -1,0 +1,7 @@
+[Unit]
+Description=WLAN anhand der GPS-Position auf das passende NetworkManager-Profil umschalten
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/wifi-by-location.py
